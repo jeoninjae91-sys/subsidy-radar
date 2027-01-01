@@ -6,7 +6,7 @@
 import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { PATHS, ROOT, isMain, readJson, writeJson } from "./config.js";
-import { finalize, requestParams } from "./enrich.js";
+import { finalize, requestParams, selectTodo } from "./enrich.js";
 
 const BATCHES = path.join(ROOT, "data", "batches.json"); // [{id, createdAt, map: {custom_id: 서비스ID}, collected}]
 const MAX_PER_BATCH = 100000;
@@ -18,8 +18,7 @@ export async function submit(limit = 0) {
 
   // 이미 진행 중인(미수집) 배치에 들어간 건은 제외
   const pending = new Set(batches.filter((b) => !b.collected).flatMap((b) => Object.values(b.map)));
-  let todo = Object.values(services)
-    .filter((s) => enriched[s.서비스ID]?.method !== "claude" || enriched[s.서비스ID]?.sourceUpdatedAt !== s.수정일시)
+  let todo = selectTodo(services, enriched).todo
     .filter((s) => !pending.has(s.서비스ID))
     .sort((a, b) => Number(b.조회수 || 0) - Number(a.조회수 || 0));
   if (limit > 0) todo = todo.slice(0, limit);

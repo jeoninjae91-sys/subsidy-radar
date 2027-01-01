@@ -1,6 +1,7 @@
 // 2단계: 가공 — Claude가 원문을 "누가·얼마·언제까지·어떻게"로 요약하고 분류한다.
-// 수정일시가 바뀐 건만 다시 처리하므로 매일 돌려도 비용은 변경분만큼만 든다.
+// 수정일시가 바뀌어도 AI에 보내는 내용(slimRecord)이 그대로면 건너뛴다. 공공데이터는 내용 변화 없이 날짜만 한꺼번에 바뀌는 일이 잦다.
 // ANTHROPIC_API_KEY가 없으면 규칙 기반 요약으로 대체해 파이프라인은 끝까지 돈다.
+import crypto from "node:crypto";
 import path from "node:path";
 import Anthropic from "@anthropic-ai/sdk";
 import { CATEGORIES, CONFIG, PATHS, ROOT, isMain, readJson, writeJson } from "./config.js";
@@ -59,6 +60,34 @@ const PICK = ["서비스명", "서비스목적요약", "지원대상", "선정�
 
 function slimRecord(s) {
   return Object.fromEntries(PICK.filter((k) => s[k]).map((k) => [k, String(s[k]).slice(0, 2000)]));
+}
+
+// AI에 실제로 보내는 내용의 해시. 모델·프롬프트는 넣지 않는다(넣으면 모델을 바꾸는 날 전체가 다시 처리된다).
+export function sourceHash(s) {
+  return crypto.createHash("sha256").update(JSON.stringify(slimRecord(s))).digest("hex");
+}
+
+// 다시 요약해야 하면 true. 날짜만 바뀐 건은 날짜를 맞추고 false.
+export function needsEnrich(s, e) {
+  if (!e || e.method === "rule") return true;
+  if (e.sourceUpdatedAt === s.수정일시) return false;
+  if (!e.sourceHash || e.sourceHash !== sourceHash(s)) return true;
+  e.sourceUpdatedAt = s.수정일시;
+  return false;
+}
+
+// 처리할 건을 고른다. 해시가 없는 예전 결과는 원문이 그대로일 때만 채운다. changed = enriched에서 날짜·해시만 바뀐 건수
+export function selectTodo(services, enriched) {
+  let changed = 0;
+  const todo = Object.values(services).filter((s) => {
+    const e = enriched[s.서비스ID];
+    if (e && !e.sourceHash && e.sourceUpdatedAt === s.수정일시) { e.sourceHash = sourceHash(s); changed++; }
+    const before = e?.sourceUpdatedAt;
+    const need = needsEnrich(s, e);
+    if (e && e.sourceUpdatedAt !== before) changed++;
+    return need;
+  });
+  return { todo, changed };
 }
 
 // ---------- 규칙 기반 대체 요약 (API 키 없을 때 / 실패 시) ----------
@@ -125,7 +154,7 @@ export function requestParams(s) {
 export function finalize(s, result, method, error) {
   if (!CATEGORIES[result.category]) result.category = "etc";
   if (result.deadline && !/^\d{4}-\d{2}-\d{2}$/.test(result.deadline)) result.deadline = parseDeadline(s.신청기한);
-  return { ...result, method, error, sourceUpdatedAt: s.수정일시, enrichedAt: new Date().toISOString() };
+  return { ...result, method, error, sourceUpdatedAt: s.수정일시, sourceHash: sourceHash(s), enrichedAt: new Date().toISOString() };
 }
 
 async function claudeEnrich(client, s) {
@@ -160,12 +189,13 @@ export async function enrichAll() {
   // 사라진 서비스 정리
   for (const id of Object.keys(enriched)) if (!services[id]) delete enriched[id];
 
-  let todo = Object.values(services).filter(
-    (s) => enriched[s.서비스ID]?.sourceUpdatedAt !== s.수정일시 || enriched[s.서비스ID]?.method === "rule",
-  );
-  // 규칙 기반 결과는 키가 생기면 Claude로 다시 처리. 키가 없으면 새/변경 건만 규칙 기반으로.
+  let { todo, changed } = selectTodo(services, enriched);
+  if (changed) writeJson(PATHS.enriched, enriched); // 처리할 건이 없어도 날짜·해시는 저장
+  console.log(`[enrich] 내용이 그대로라 날짜·해시만 갱신 ${changed}건`);
+  // 규칙 기반 결과는 키가 생기면 Claude로 다시 처리. 키가 없으면 AI 요약이 없는 새/변경 건만 규칙 기반으로.
   const useClaude = hasClaudeCredentials();
-  if (!useClaude) todo = todo.filter((s) => enriched[s.서비스ID]?.sourceUpdatedAt !== s.수정일시);
+  const hasAi = (s) => Boolean(enriched[s.서비스ID]) && enriched[s.서비스ID].method !== "rule";
+  if (!useClaude) todo = todo.filter((s) => !hasAi(s) && enriched[s.서비스ID]?.sourceUpdatedAt !== s.수정일시);
   // 새·변경 건 먼저, 그다음 조회수 많은(=검색 수요 큰) 순으로 Claude 처리
   todo.sort((a, b) =>
     (enriched[a.서비스ID] ? 1 : 0) - (enriched[b.서비스ID] ? 1 : 0) || Number(b.조회수 || 0) - Number(a.조회수 || 0));
@@ -201,6 +231,11 @@ export async function enrichAll() {
         }
         error = e.message;
         failed++;
+        if (hasAi(s)) {
+          // 기존 AI 요약을 규칙 기반으로 덮어쓰지 않는다. 날짜·해시도 그대로 둬서 다음 실행에서 다시 시도
+          console.warn(`[enrich] Claude 실패 → 기존 요약 유지 ${s.서비스ID}: ${error}`);
+          return;
+        }
         console.warn(`[enrich] Claude 실패 → 규칙 기반 대체 ${s.서비스ID}: ${error}`);
       }
     }
